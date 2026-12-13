@@ -85,7 +85,8 @@ function isLoopbackUrl(url) {
 }
 function secretTransportAllowed(url) {
 	try {
-		return new URL(url).protocol === "https:" || isLoopbackUrl(url);
+		const parsed = new URL(url);
+		return !parsed.username && !parsed.password && (parsed.protocol === "https:" || parsed.protocol === "http:" && isLoopbackUrl(url));
 	} catch {
 		return false;
 	}
@@ -96,16 +97,14 @@ var InsecureSecretTransportError = class extends Error {
 		try {
 			target = new URL(url).origin;
 		} catch {}
-		super(`Refusing to send AGENTMEMORY_SECRET over plain HTTP to ${target}. Use an https:// AGENTMEMORY_URL, or reach the server through a loopback address (for example an SSH tunnel to http://localhost:3111).`);
+		super(`Refusing to send memory data or credentials over plain HTTP to ${target}. Use an https:// AGENTMEMORY_URL, or reach the server through a loopback address (for example an SSH tunnel to http://localhost:3111).`);
 		this.name = "InsecureSecretTransportError";
 	}
 };
 function resolveClientSecret(baseUrl, env = process.env) {
+	if (!secretTransportAllowed(baseUrl)) throw new InsecureSecretTransportError(baseUrl);
 	const fromEnv = usable(env[SECRET_KEY]);
-	if (fromEnv) {
-		if (!secretTransportAllowed(baseUrl)) throw new InsecureSecretTransportError(baseUrl);
-		return fromEnv;
-	}
+	if (fromEnv) return fromEnv;
 	if (env.AGENTMEMORY_CREDENTIAL_MODE === "explicit") return "";
 	if (!isLoopbackUrl(baseUrl)) return "";
 	return readEnvFileSecret() || readStoredSecret(env);
@@ -128,6 +127,10 @@ function hookSetting(name, env = process.env) {
 	if (option) return option;
 	if (name === "AGENTMEMORY_SECRET" && optionKey in env) return void 0;
 	return filled(env[name]);
+}
+function contextInjectionEnabled() {
+	const name = "AGENTMEMORY_INJECT_CONTEXT";
+	return (process.env[name] ?? readEnvFileValue(name)) === "true";
 }
 function resolveSettingSecret(url, env = process.env) {
 	const secretEnv = { ...env };
@@ -203,7 +206,6 @@ function isSdkChildContext(payload) {
 	if (!payload || typeof payload !== "object") return false;
 	return payload.entrypoint === "sdk-ts";
 }
-const INJECT_CONTEXT = process.env["AGENTMEMORY_INJECT_CONTEXT"] === "true";
 const ENDPOINT = resolveHookEndpoint();
 const REST_URL = ENDPOINT.url;
 const INJECT_TIMEOUT_MS = 1500;
@@ -252,8 +254,9 @@ async function main() {
 			cwd
 		})
 	};
-	if (!INJECT_CONTEXT) {
+	if (!contextInjectionEnabled()) {
 		fetch(url, {
+			redirect: "error",
 			...init,
 			signal: AbortSignal.timeout(REGISTER_TIMEOUT_MS)
 		}).catch(() => {});
@@ -261,6 +264,7 @@ async function main() {
 	}
 	try {
 		const res = await fetch(url, {
+			redirect: "error",
 			...init,
 			signal: AbortSignal.timeout(INJECT_TIMEOUT_MS)
 		});
