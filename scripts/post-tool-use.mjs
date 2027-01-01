@@ -1,259 +1,9 @@
 #!/usr/bin/env node
 import "./env-loader.mjs";
-import { execSync } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
-import { captureObservation, isDrainChild, runDrainChild, withEventId } from "./_capture.mjs";
-//#region src/functions/privacy.ts
-const PRIVATE_TAG_TOKEN_RE = /<private(?=\s|>)[^>]*>|<\/private\s*>/gi;
-function redactPrivateBlocks(input) {
-	const tokens = new RegExp(PRIVATE_TAG_TOKEN_RE.source, PRIVATE_TAG_TOKEN_RE.flags);
-	let out = "";
-	let cursor = 0;
-	let depth = 0;
-	for (let match = tokens.exec(input); match; match = tokens.exec(input)) {
-		const closing = match[0].startsWith("</");
-		if (depth === 0) {
-			if (closing) continue;
-			out += input.slice(cursor, match.index);
-			depth = 1;
-		} else if (closing) {
-			depth -= 1;
-			if (depth === 0) {
-				out += "[REDACTED]";
-				cursor = match.index + match[0].length;
-			}
-		} else depth += 1;
-	}
-	if (depth > 0) return `${out}[REDACTED]`;
-	return out + input.slice(cursor);
-}
-const JSON_CREDENTIAL_RE = /("(?:api[_-]?key|(?:access|refresh|auth)[_-]?token|client[_-]?secret|private[_-]?key|secret|token|password|credential|auth(?:orization)?)"\s*:\s*")(?:[^"\\]|\\.)*"/gi;
-const SECRET_PATTERN_SOURCES = [
-	/(?:api[_-]?key|secret|token|password|credential|auth)[\s]*[=:]\s*["']?[A-Za-z0-9_\-/.+]{20,}["']?/gi,
-	/Bearer\s+[A-Za-z0-9._\-+/=]{20,}/gi,
-	/(?<![\p{L}\p{N}\p{M}_])sk-proj-[A-Za-z0-9\-_]{20,}/gu,
-	/(?<![\p{L}\p{N}\p{M}_])(?:sk|pk|rk|ak)-[A-Za-z0-9][A-Za-z0-9\-_]{19,}/gu,
-	/(?<![\p{L}\p{N}\p{M}_])sk-ant-[A-Za-z0-9\-_]{20,}/gu,
-	/gh[pus]_[A-Za-z0-9]{36,}/g,
-	/github_pat_[A-Za-z0-9_]{22,}/g,
-	/xoxb-[A-Za-z0-9\-]+/g,
-	/AKIA[0-9A-Z]{16}/g,
-	/AIza[A-Za-z0-9\-_]{35}/g,
-	/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
-	/npm_[A-Za-z0-9]{36}/g,
-	/glpat-[A-Za-z0-9\-_]{20,}/g,
-	/dop_v1_[A-Za-z0-9]{64}/g
-];
-const PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g;
-const URL_CREDENTIALS_RE = /(?<=\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#@:"'<>]*:[^\s/?#@"'<>]+@/gi;
-function stripPrivateData(input) {
-	return stripSecrets(redactPrivateBlocks(input));
-}
-function stripSecrets(input) {
-	return redactSecrets(input, false);
-}
-function redactSecrets(input, importing) {
-	let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
-	result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), "[REDACTED_SECRET]@");
-	result = result.replace(JSON_CREDENTIAL_RE, "$1[REDACTED_SECRET]\"");
-	if (importing) result = result.replace(/\b(?:[\w-]{1,64}[_-])?(?:password|passwd|api[_-]?key|token|secret|credential|auth(?:orization)?)[ \t]*[:=][ \t]*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:Bearer|Basic)\s+[^\s,;]+|[^\s,;]+)/gi, "[REDACTED_SECRET]").replace(/\b(?:Bearer|Basic)\s+[a-z0-9._~+\/=-]{8,}/gi, "[REDACTED_SECRET]");
-	for (const source of SECRET_PATTERN_SOURCES) {
-		const pattern = new RegExp(source.source, source.flags);
-		result = result.replace(pattern, "[REDACTED_SECRET]");
-	}
-	return result;
-}
-function scrubRecord(value, options = {}) {
-	const strip = options.strip ?? stripPrivateData;
-	if (typeof value === "string") return strip(value);
-	if (Array.isArray(value)) return value.map((item) => scrubRecord(item, options));
-	if (value !== null && typeof value === "object") {
-		const proto = Object.getPrototypeOf(value);
-		if (proto !== Object.prototype && proto !== null) return value;
-		const entries = Object.entries(value).map(([key, item]) => [options.scrubKeys ? strip(key) : key, item]);
-		const reserved = new Set(entries.map(([key]) => key));
-		const used = /* @__PURE__ */ new Set();
-		return Object.fromEntries(entries.map(([key, item]) => {
-			let unique = key;
-			if (used.has(unique)) {
-				let suffix = 2;
-				do
-					unique = `${key}_${suffix++}`;
-				while (reserved.has(unique) || used.has(unique));
-			}
-			used.add(unique);
-			return [unique, scrubRecord(item, options)];
-		}));
-	}
-	return value;
-}
-//#endregion
-//#region src/hooks/_capture-filter.ts
-const DEFAULT_DENY_PATTERNS = [
-	"memory_*",
-	"toolsearch",
-	"listmcpresources",
-	"fetchmcpresource"
-];
-function parseEnvList(raw) {
-	if (!raw?.trim()) return void 0;
-	return raw.split(/[,\s]+/).map((part) => part.trim()).filter(Boolean);
-}
-function bareToolName(toolName) {
-	const trimmed = toolName.trim();
-	if (/^mcp__/i.test(trimmed)) {
-		const parts = trimmed.split("__");
-		if (parts.length >= 3) return parts[parts.length - 1];
-	}
-	return trimmed;
-}
-function normalizePattern(pattern) {
-	return pattern.trim().toLowerCase();
-}
-function matchesPattern(toolName, pattern) {
-	const bare = bareToolName(toolName).toLowerCase();
-	const full = toolName.trim().toLowerCase();
-	const pat = normalizePattern(pattern);
-	if (!pat.includes("*")) return bare === pat || full === pat;
-	const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
-	const re = new RegExp(`^${escaped.replace(/\*/g, ".*")}$`);
-	return re.test(bare) || re.test(full);
-}
-function matchesAny(toolName, patterns) {
-	return patterns.some((pattern) => matchesPattern(toolName, pattern));
-}
-function shouldCaptureTool(toolName) {
-	if (typeof toolName !== "string" || !toolName.trim()) return true;
-	const allow = parseEnvList(process.env["AGENTMEMORY_CAPTURE_ALLOW"]);
-	if (allow) return matchesAny(toolName, allow);
-	return !matchesAny(toolName, [...DEFAULT_DENY_PATTERNS, ...parseEnvList(process.env["AGENTMEMORY_CAPTURE_DENY"]) ?? []]);
-}
-function captureOutputMax() {
-	const raw = process.env["AGENTMEMORY_CAPTURE_OUTPUT_MAX"];
-	if (!raw?.trim()) return 8e3;
-	const parsed = Number.parseInt(raw, 10);
-	return Number.isFinite(parsed) && parsed > 0 ? parsed : 8e3;
-}
-function cut(value, max) {
-	if (value.length <= max) return value;
-	const end = /[\uD800-\uDBFF]/.test(value[max - 1] ?? "") ? max - 1 : max;
-	return value.slice(0, end);
-}
-const JSON_WHITESPACE_ESCAPES = {
-	n: "\n",
-	r: "\r",
-	t: "	"
-};
-const SECRET_KEY_SUFFIXES = [
-	"apikey",
-	"secret",
-	"token",
-	"password",
-	"passwd",
-	"credential",
-	"credentials"
-];
-const SECRET_KEY_WORDS = new Set(["auth", "authorization"]);
-function isSecretKeyName(key) {
-	if (!/^[\w.-]{1,64}$/.test(key)) return false;
-	const words = key.replace(/([a-z])([A-Z])/g, "$1_$2").replace(/([A-Za-z])(\d)/g, "$1_$2").toLowerCase().split(/[_.\-\d]+/).filter(Boolean);
-	return words.some((word, i) => SECRET_KEY_WORDS.has(word) || SECRET_KEY_SUFFIXES.some((suffix) => word.endsWith(suffix)) || word === "api" && words[i + 1] === "key");
-}
-function redactSecretKeys(value) {
-	if (Array.isArray(value)) return value.map(redactSecretKeys);
-	if (value === null || typeof value !== "object") return value;
-	const proto = Object.getPrototypeOf(value);
-	if (proto !== Object.prototype && proto !== null) return value;
-	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, typeof item === "string" && item && isSecretKeyName(key) ? "[REDACTED_SECRET]" : redactSecretKeys(item)]));
-}
-function scrubSecrets(value) {
-	return scrubRecord(redactSecretKeys(value), {
-		scrubKeys: true,
-		strip: stripSecrets
-	});
-}
-function redactSerialized(serialized) {
-	return stripPrivateData(serialized.replace(/\\([\\nrt])/g, (escape, c) => JSON_WHITESPACE_ESCAPES[c] ?? escape)).replace(/[\n\r\t]/g, (c) => JSON.stringify(c).slice(1, -1));
-}
-function truncateWithSuffix(value, max, suffix) {
-	const safe = stripPrivateData(value);
-	if (safe.length <= max) return safe;
-	return max <= suffix.length ? suffix.slice(0, max) : cut(safe, max - suffix.length) + suffix;
-}
-function truncateCaptureOutput(value, max) {
-	if (typeof value === "string" && value.length > max) return truncateWithSuffix(value, max, "\n[...truncated]");
-	if (typeof value === "object" && value !== null) {
-		if (JSON.stringify(value).length > max) return truncateWithSuffix(redactSerialized(JSON.stringify(scrubSecrets(value))), max, "...[truncated]");
-		return value;
-	}
-	return value;
-}
-//#endregion
-//#region src/hooks/_project.ts
-function resolveProject(cwd, gitEnv) {
-	const explicit = process.env["AGENTMEMORY_PROJECT_NAME"];
-	if (explicit && explicit.trim()) return explicit.trim();
-	const dir = cwd && cwd.trim() ? cwd : process.cwd();
-	const startDir = sessionStartDir();
-	return repositoryName(dir, gitEnv) ?? (startDir && repositoryName(startDir, gitEnv)) ?? basename(startDir ?? dir);
-}
-function sessionStartDir() {
-	return [process.env["DEVIN_PROJECT_DIR"], process.env["CLAUDE_PROJECT_DIR"]].find((dir) => dir?.trim());
-}
-function repositoryName(dir, env) {
-	try {
-		const [top, gitDir, commonDir] = execSync("git rev-parse --show-toplevel --git-dir --git-common-dir", {
-			cwd: dir,
-			env,
-			stdio: [
-				"ignore",
-				"pipe",
-				"ignore"
-			],
-			timeout: 500
-		}).toString().trim().split(/\r?\n/);
-		if (top) return basename(repositoryRoot(dir, top, gitDir, commonDir));
-	} catch {}
-}
-function repositoryRoot(dir, top, gitDir, commonDir) {
-	if (!gitDir || !commonDir) return top;
-	const physical = realpathSync(dir);
-	const common = resolve(physical, commonDir);
-	if (resolve(physical, gitDir) === common || basename(common) !== ".git") return top;
-	return dirname(common);
-}
-function hookCwd(data) {
-	if (!data || typeof data !== "object") return void 0;
-	if (typeof data.cwd === "string" && data.cwd.trim()) return data.cwd;
-	const roots = data.workspace_roots;
-	if (Array.isArray(roots)) {
-		for (const root of roots) if (typeof root === "string" && root.trim()) return root;
-	}
-	return sessionStartDir();
-}
-//#endregion
+import { captureAddress, captureOutputMax, runCaptureHook, sendObservation, shouldCaptureTool, truncateCaptureOutput, withEventId } from "./_capture.mjs";
 //#region src/hooks/post-tool-use.ts
-function isSdkChildContext(payload) {
-	if (process.env["AGENTMEMORY_SDK_CHILD"] === "1") return true;
-	if (!payload || typeof payload !== "object") return false;
-	return payload.entrypoint === "sdk-ts";
-}
 const OBSERVE_TIMEOUT_MS = 3e3;
-const EXIT_CAP_MS = 3500;
-async function main() {
-	if (isDrainChild()) return runDrainChild();
-	let input = "";
-	for await (const chunk of process.stdin) input += chunk;
-	let data;
-	try {
-		data = JSON.parse(input);
-	} catch {
-		return;
-	}
-	if (!data || typeof data !== "object") return;
-	if (isSdkChildContext(data)) return;
-	const sessionId = data.session_id || data.sessionId || data.conversation_id || "unknown";
+runCaptureHook((data) => {
 	const toolName = data.tool_name ?? data.toolName;
 	if (!shouldCaptureTool(toolName)) return;
 	const toolInput = data.tool_input ?? data.toolArgs;
@@ -262,13 +12,10 @@ async function main() {
 		...typeof data.agent_type === "string" && data.agent_type ? { agent_type: data.agent_type } : {}
 	};
 	const { imageData, cleanOutput } = extractImageData(toolOutput(data));
-	const cwd = hookCwd(data) || process.cwd();
 	const toolOutputText = truncateCaptureOutput(cleanOutput, captureOutputMax());
-	captureObservation(withEventId({
+	sendObservation(withEventId({
 		hookType: "post_tool_use",
-		sessionId,
-		project: resolveProject(cwd),
-		cwd,
+		...captureAddress(data),
 		timestamp: (/* @__PURE__ */ new Date()).toISOString(),
 		data: {
 			...agent,
@@ -284,8 +31,7 @@ async function main() {
 		tool_output: toolOutputText,
 		image_data: imageData
 	}), OBSERVE_TIMEOUT_MS);
-	setTimeout(() => process.exit(0), EXIT_CAP_MS).unref();
-}
+});
 function toolOutput(data) {
 	if (data.tool_response !== void 0) return data.tool_response;
 	if (data.tool_output !== void 0) return data.tool_output;
@@ -322,7 +68,6 @@ function extractImageData(output) {
 		cleanOutput: output
 	};
 }
-main().catch(() => process.exit(0));
 //#endregion
 export {};
 

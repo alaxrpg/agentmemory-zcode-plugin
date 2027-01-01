@@ -1,76 +1,7 @@
 #!/usr/bin/env node
 import "./env-loader.mjs";
-import { execSync } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
-import { REST_URL, authHeaders, captureObservation, isDrainChild, runDrainChild, stripPrivateData, transportBlocked, withEventId } from "./_capture.mjs";
-//#region src/hooks/_project.ts
-function resolveProject(cwd, gitEnv) {
-	const explicit = process.env["AGENTMEMORY_PROJECT_NAME"];
-	if (explicit && explicit.trim()) return explicit.trim();
-	const dir = cwd && cwd.trim() ? cwd : process.cwd();
-	const startDir = sessionStartDir();
-	return repositoryName(dir, gitEnv) ?? (startDir && repositoryName(startDir, gitEnv)) ?? basename(startDir ?? dir);
-}
-function sessionStartDir() {
-	return [process.env["DEVIN_PROJECT_DIR"], process.env["CLAUDE_PROJECT_DIR"]].find((dir) => dir?.trim());
-}
-function repositoryName(dir, env) {
-	try {
-		const [top, gitDir, commonDir] = execSync("git rev-parse --show-toplevel --git-dir --git-common-dir", {
-			cwd: dir,
-			env,
-			stdio: [
-				"ignore",
-				"pipe",
-				"ignore"
-			],
-			timeout: 500
-		}).toString().trim().split(/\r?\n/);
-		if (top) return basename(repositoryRoot(dir, top, gitDir, commonDir));
-	} catch {}
-}
-function repositoryRoot(dir, top, gitDir, commonDir) {
-	if (!gitDir || !commonDir) return top;
-	const physical = realpathSync(dir);
-	const common = resolve(physical, commonDir);
-	if (resolve(physical, gitDir) === common || basename(common) !== ".git") return top;
-	return dirname(common);
-}
-function hookCwd(data) {
-	if (!data || typeof data !== "object") return void 0;
-	if (typeof data.cwd === "string" && data.cwd.trim()) return data.cwd;
-	const roots = data.workspace_roots;
-	if (Array.isArray(roots)) {
-		for (const root of roots) if (typeof root === "string" && root.trim()) return root;
-	}
-	return sessionStartDir();
-}
-//#endregion
-//#region src/hooks/_endpoint.ts
-const OPTION_PREFIX = "CLAUDE_PLUGIN_OPTION_";
-function filled(value) {
-	const trimmed = value?.trim();
-	if (!trimmed || trimmed.startsWith("${") && trimmed.endsWith("}")) return void 0;
-	return value;
-}
-function hookSetting(name, env = process.env) {
-	const optionKey = `${OPTION_PREFIX}${name}`;
-	const option = filled(env[optionKey])?.trim();
-	if (option) return option;
-	if (name === "AGENTMEMORY_SECRET" && optionKey in env) return void 0;
-	return filled(env[name]);
-}
-function hookAgentId() {
-	return hookSetting("AGENT_ID")?.trim().slice(0, 128);
-}
-//#endregion
+import { REST_URL, authHeaders, captureObservation, codexHookEnabled, codexHost, hookAgentId, internalCodexHost, legacyTurnSlot, runCaptureHook, stripPrivateData, transportBlocked, turnContext, withEventId } from "./_capture.mjs";
 //#region src/hooks/stop.ts
-function isSdkChildContext(payload) {
-	if (process.env["AGENTMEMORY_SDK_CHILD"] === "1") return true;
-	if (!payload || typeof payload !== "object") return false;
-	return payload.entrypoint === "sdk-ts";
-}
 const OBSERVE_TIMEOUT_MS = 2e3;
 const EXIT_CAP_MS = 3500;
 const END_CAP_MS = 1500;
@@ -87,42 +18,37 @@ function boundReply(reply) {
 		bytes: Buffer.byteLength(safe, "utf8")
 	};
 }
-async function main() {
-	if (isDrainChild()) return runDrainChild();
-	let input = "";
-	for await (const chunk of process.stdin) input += chunk;
-	let data;
-	try {
-		data = JSON.parse(input);
-	} catch {
-		return;
-	}
-	if (!data || typeof data !== "object") return;
-	if (isSdkChildContext(data)) return;
-	const sessionId = data.session_id || data.sessionId || data.conversation_id || "unknown";
-	const cwd = hookCwd(data) || process.cwd();
-	const project = resolveProject(cwd);
+runCaptureHook(async (data) => {
+	const { enabled, sessionId, cwd, project, folder, bound, original } = turnContext(data, "stop");
+	if (enabled && internalCodexHost(data)) return;
 	const reply = data.last_assistant_message;
-	if (typeof reply === "string" && reply.trim()) {
+	if ((!enabled || !codexHost(data) || bound) && typeof reply === "string" && reply.trim()) {
 		const capture = setTimeout(() => process.exit(0), EXIT_CAP_MS).unref();
-		const bounded = boundReply(reply);
-		await captureObservation(withEventId({
+		const bounded = bound && codexHookEnabled("AGENTMEMORY_RETAIN_TURN_TEXT") ? {
+			text: stripPrivateData(reply),
+			bytes: void 0
+		} : boundReply(reply);
+		const body = {
 			hookType: "stop",
-			sessionId,
-			project,
+			sessionId: original !== original.trim() ? original : sessionId,
+			project: bound ? folder : project,
 			cwd,
 			timestamp: (/* @__PURE__ */ new Date()).toISOString(),
 			data: {
+				...bound ? { turn_id: bound.turn.turnId } : {},
 				last_assistant_message: bounded.text,
 				...bounded.bytes === void 0 ? {} : { last_assistant_message_bytes: bounded.bytes }
 			}
-		}, {}), OBSERVE_TIMEOUT_MS).catch(() => {});
+		};
+		await captureObservation(bound ? {
+			...body,
+			eventId: legacyTurnSlot(bound.eventId, body) ?? bound.eventId
+		} : withEventId(body, {}), OBSERVE_TIMEOUT_MS).catch(() => {});
 		clearTimeout(capture);
 	}
 	setTimeout(() => process.exit(0), END_CAP_MS).unref();
 	if (transportBlocked()) return;
-}
-main().catch(() => process.exit(0));
+});
 //#endregion
 export {};
 
